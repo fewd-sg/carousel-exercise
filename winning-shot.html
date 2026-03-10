@@ -1,0 +1,987 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=480, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>WINNING SHOT - Changi Arcade</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #050200;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 100vh;
+    font-family: 'Arial Black', Arial, sans-serif;
+    overflow: hidden;
+    touch-action: none;
+  }
+  canvas {
+    display: block;
+    cursor: pointer;
+    touch-action: none;
+  }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+const W = 480, H = 820;
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+
+function resize() {
+  const scale = Math.min(window.innerWidth / W, window.innerHeight / H);
+  canvas.width = W;
+  canvas.height = H;
+  canvas.style.width = (W * scale) + 'px';
+  canvas.style.height = (H * scale) + 'px';
+}
+resize();
+window.addEventListener('resize', resize);
+
+// --- PRIZES ---
+const PRIZES = [
+  { label: '$5 Voucher',      color: '#4CAF50', weight: 30 },
+  { label: 'Local Souvenir',  color: '#2196F3', weight: 25 },
+  { label: 'Return Voucher',  color: '#9C27B0', weight: 20 },
+  { label: 'Bag Charm',       color: '#FF5722', weight: 12 },
+  { label: '5g Gold Bar',     color: '#FFD700', weight: 7  },
+  { label: '10g Gold Bar',    color: '#FFA000', weight: 4  },
+  { label: 'iPhone 17 Pro',   color: '#00BCD4', weight: 1.5},
+  { label: '$1,000 Cash',     color: '#F44336', weight: 0.5},
+];
+const totalWeight = PRIZES.reduce((s, p) => s + p.weight, 0);
+
+function pickPrize() {
+  let r = Math.random() * totalWeight, cum = 0;
+  for (let p of PRIZES) { cum += p.weight; if (r <= cum) return p; }
+  return PRIZES[0];
+}
+
+// --- GAME STATE ---
+let state = 'IDLE';
+let prize = null;
+let prizeSlotIndex = 0;
+
+// Launcher
+const LAUNCHER_X = W / 2;
+const LAUNCHER_Y = H - 80;
+let isHolding = false;
+let holdStart = 0;
+let power = 0; // 0..1
+let pullAngle = 0; // radians, slight variation
+
+// Ball
+let ball = { x: LAUNCHER_X, y: LAUNCHER_Y - 20, vx: 0, vy: 0, r: 14, trail: [] };
+
+// Travel / spiral state
+let travelPhase = 'arc'; // 'arc' | 'spiral' | 'drop'
+let spiralT = 0;
+let spiralSpeed = 0;
+let dropProgress = 0;
+let ballFinalX = 0;
+let ballFinalY = 0;
+
+// Pegs
+const PLINKO_TOP = 340;
+const PLINKO_BOTTOM = 580;
+const PEG_ROWS = 5;
+const pegs = [];
+(function buildPegs() {
+  for (let row = 0; row < PEG_ROWS; row++) {
+    const cols = (row % 2 === 0) ? 6 : 5;
+    const y = PLINKO_TOP + row * ((PLINKO_BOTTOM - PLINKO_TOP) / (PEG_ROWS - 1));
+    const offset = (row % 2 === 0) ? 0 : 35;
+    for (let col = 0; col < cols; col++) {
+      const x = 50 + offset + col * (W - 100 - offset * 2 + (row % 2 === 0 ? 0 : 0)) / (cols - 1);
+      pegs.push({ x, y, r: 6, flash: 0 });
+    }
+  }
+})();
+
+// Slot positions (8 slots)
+const NUM_SLOTS = PRIZES.length;
+const SLOT_Y = PLINKO_BOTTOM + 60;
+const SLOT_W = (W - 40) / NUM_SLOTS;
+const slots = PRIZES.map((p, i) => ({
+  x: 20 + SLOT_W * i + SLOT_W / 2,
+  y: SLOT_Y,
+  prize: p,
+  flash: 0,
+  active: false
+}));
+
+// Particles
+let particles = [];
+// Screen flash
+let flashAlpha = 0;
+
+// Spiral track control points
+const SPIRAL_CX = W / 2;
+const SPIRAL_CY = 200;
+const SPIRAL_R_OUTER = 120;
+const SPIRAL_LOOPS = 2.5;
+
+function spiralPoint(t) {
+  // t: 0..1, maps to outer->inner spiral
+  const angle = t * SPIRAL_LOOPS * Math.PI * 2 - Math.PI / 2;
+  const r = SPIRAL_R_OUTER * (1 - t * 0.7);
+  return {
+    x: SPIRAL_CX + Math.cos(angle) * r,
+    y: SPIRAL_CY + Math.sin(angle) * r * 0.6
+  };
+}
+
+// --- REVEAL CARD ---
+let revealAlpha = 0;
+let revealScale = 0;
+let revealState = 'hidden'; // 'hidden' | 'animating' | 'shown'
+
+// --- IDLE ANIMATION ---
+let idleT = 0;
+let idleBobY = 0;
+
+// --- RESET TIMER ---
+let resetTimer = 0;
+
+// --- INPUT ---
+function getPos(e) {
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = W / rect.width;
+  const scaleY = H / rect.height;
+  if (e.touches) {
+    return { x: (e.touches[0].clientX - rect.left) * scaleX, y: (e.touches[0].clientY - rect.top) * scaleY };
+  }
+  return { x: (e.clientX - rect.left) * scaleX, y: (e.clientY - rect.top) * scaleY };
+}
+
+canvas.addEventListener('mousedown', onDown);
+canvas.addEventListener('touchstart', e => { e.preventDefault(); onDown(e); }, { passive: false });
+canvas.addEventListener('mouseup', onUp);
+canvas.addEventListener('touchend', e => { e.preventDefault(); onUp(e); }, { passive: false });
+
+function onDown(e) {
+  const pos = getPos(e);
+  if (state === 'IDLE') {
+    // Check if clicking near launcher
+    const dx = pos.x - LAUNCHER_X, dy = pos.y - LAUNCHER_Y;
+    if (Math.sqrt(dx * dx + dy * dy) < 80) {
+      state = 'AIMING';
+      isHolding = true;
+      holdStart = Date.now();
+      power = 0;
+      prize = pickPrize();
+      prizeSlotIndex = PRIZES.indexOf(prize);
+    }
+  } else if (state === 'REVEAL') {
+    startReset();
+  }
+}
+
+function onUp(e) {
+  if (state === 'AIMING' && isHolding) {
+    isHolding = false;
+    launch();
+  }
+}
+
+function launch() {
+  state = 'LAUNCH';
+  travelPhase = 'arc';
+  const speed = 8 + power * 12;
+  // slight angle variation
+  const angleVar = (Math.random() - 0.5) * 0.3;
+  ball.vx = Math.sin(angleVar) * speed;
+  ball.vy = -speed;
+  ball.trail = [];
+  spiralT = 0;
+}
+
+function startReset() {
+  state = 'RESET';
+  resetTimer = 60;
+  revealState = 'hidden';
+  revealAlpha = 0;
+  revealScale = 0;
+  flashAlpha = 0;
+  particles = [];
+  slots.forEach(s => { s.active = false; s.flash = 0; });
+  pegs.forEach(p => p.flash = 0);
+}
+
+// --- PARTICLES ---
+function spawnParticles(x, y, color, count) {
+  for (let i = 0; i < count; i++) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = 2 + Math.random() * 8;
+    particles.push({
+      x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - 3,
+      life: 1,
+      decay: 0.02 + Math.random() * 0.03,
+      r: 3 + Math.random() * 5,
+      color
+    });
+  }
+}
+
+// --- UPDATE ---
+let lastTime = 0;
+function update(ts) {
+  const dt = Math.min((ts - lastTime) / 16.67, 3);
+  lastTime = ts;
+  idleT += 0.02 * dt;
+  idleBobY = Math.sin(idleT) * 5;
+
+  if (state === 'AIMING') {
+    const held = (Date.now() - holdStart) / 1000;
+    power = Math.min(held / 1.5, 1);
+  }
+
+  if (state === 'LAUNCH' || state === 'TRAVEL') {
+    state = 'TRAVEL';
+    updateBall(dt);
+  }
+
+  // Particles
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vy += 0.3 * dt;
+    p.life -= p.decay * dt;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+
+  // Flash decay
+  if (flashAlpha > 0) flashAlpha -= 0.04 * dt;
+
+  // Peg flash decay
+  pegs.forEach(p => { if (p.flash > 0) p.flash -= 0.05 * dt; });
+  slots.forEach(s => { if (s.flash > 0 && !s.active) s.flash -= 0.05 * dt; });
+
+  // Reveal animation
+  if (revealState === 'animating') {
+    revealAlpha = Math.min(revealAlpha + 0.06 * dt, 1);
+    revealScale = Math.min(revealScale + 0.08 * dt, 1);
+    if (revealAlpha >= 1 && revealScale >= 1) revealState = 'shown';
+  }
+
+  // Reset countdown
+  if (state === 'RESET') {
+    resetTimer -= dt;
+    if (resetTimer <= 0) {
+      state = 'IDLE';
+      ball.x = LAUNCHER_X;
+      ball.y = LAUNCHER_Y - 20;
+      ball.vx = 0; ball.vy = 0;
+      ball.trail = [];
+    }
+  }
+}
+
+function updateBall(dt) {
+  if (travelPhase === 'arc') {
+    // Physics arc upward
+    ball.trail.push({ x: ball.x, y: ball.y, age: 0 });
+    if (ball.trail.length > 18) ball.trail.shift();
+    ball.trail.forEach(t => t.age += 0.08 * dt);
+
+    ball.x += ball.vx * dt;
+    ball.y += ball.vy * dt;
+    ball.vy += 0.35 * dt; // gravity
+
+    // Check if ball reaches spiral entry point
+    const sp = spiralPoint(0);
+    const distToSpiral = Math.hypot(ball.x - sp.x, ball.y - sp.y);
+    if (ball.y <= sp.y + 40 || distToSpiral < 50) {
+      travelPhase = 'spiral';
+      spiralT = 0;
+      spiralSpeed = 0.012;
+      ball.x = sp.x;
+      ball.y = sp.y;
+      ball.trail = [];
+    }
+
+    // Bounce off walls
+    if (ball.x < ball.r) { ball.x = ball.r; ball.vx *= -0.7; }
+    if (ball.x > W - ball.r) { ball.x = W - ball.r; ball.vx *= -0.7; }
+
+  } else if (travelPhase === 'spiral') {
+    spiralT += spiralSpeed * dt;
+    spiralSpeed = Math.min(spiralSpeed + 0.0003 * dt, 0.025);
+
+    const sp = spiralPoint(spiralT);
+    ball.trail.push({ x: ball.x, y: ball.y, age: 0 });
+    if (ball.trail.length > 18) ball.trail.shift();
+    ball.trail.forEach(t => t.age += 0.08 * dt);
+
+    ball.x = sp.x;
+    ball.y = sp.y;
+
+    if (spiralT >= 1) {
+      travelPhase = 'plinko';
+      ball.trail = [];
+      // Start plinko from spiral exit
+      const ep = spiralPoint(1);
+      ball.x = ep.x;
+      ball.y = ep.y;
+      ball.vx = (Math.random() - 0.5) * 4;
+      ball.vy = 3;
+    }
+
+  } else if (travelPhase === 'plinko') {
+    ball.trail.push({ x: ball.x, y: ball.y, age: 0 });
+    if (ball.trail.length > 12) ball.trail.shift();
+    ball.trail.forEach(t => t.age += 0.1 * dt);
+
+    ball.x += ball.vx * dt;
+    ball.y += ball.vy * dt;
+    ball.vy += 0.4 * dt;
+
+    // Peg collisions
+    pegs.forEach(peg => {
+      const dx = ball.x - peg.x, dy = ball.y - peg.y;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      if (dist < ball.r + peg.r + 2) {
+        peg.flash = 1;
+        const nx = dx / dist, ny = dy / dist;
+        const dot = ball.vx * nx + ball.vy * ny;
+        ball.vx = (ball.vx - 2 * dot * nx) * 0.7 + (Math.random() - 0.5) * 1.5;
+        ball.vy = Math.abs(ball.vy * 0.6) + 1;
+        ball.x = peg.x + nx * (ball.r + peg.r + 3);
+        ball.y = peg.y + ny * (ball.r + peg.r + 3);
+        spawnParticles(peg.x, peg.y, '#FFD700', 4);
+      }
+    });
+
+    // Wall bounce
+    if (ball.x < 25 + ball.r) { ball.x = 25 + ball.r; ball.vx = Math.abs(ball.vx) * 0.7; }
+    if (ball.x > W - 25 - ball.r) { ball.x = W - 25 - ball.r; ball.vx = -Math.abs(ball.vx) * 0.7; }
+
+    // Steer toward winning slot subtly
+    const targetSlot = slots[prizeSlotIndex];
+    if (ball.y > PLINKO_TOP + (PLINKO_BOTTOM - PLINKO_TOP) * 0.6) {
+      const steerX = targetSlot.x - ball.x;
+      ball.vx += steerX * 0.012 * dt;
+      ball.vx = Math.max(-6, Math.min(6, ball.vx));
+    }
+
+    // Ball lands in slot
+    if (ball.y > SLOT_Y - 20) {
+      ball.x = targetSlot.x;
+      ball.y = SLOT_Y - 10;
+      ball.vx = 0; ball.vy = 0;
+      ball.trail = [];
+      travelPhase = 'landed';
+      onLanded();
+    }
+  }
+}
+
+function onLanded() {
+  state = 'REVEAL';
+  slots[prizeSlotIndex].active = true;
+  flashAlpha = 0.8;
+  spawnParticles(slots[prizeSlotIndex].x, SLOT_Y, prize.color, 60);
+  spawnParticles(ball.x, ball.y, '#FFD700', 40);
+  setTimeout(() => {
+    revealState = 'animating';
+    revealAlpha = 0;
+    revealScale = 0;
+  }, 400);
+}
+
+// --- DRAW ---
+function draw() {
+  // Background
+  ctx.fillStyle = '#050200';
+  ctx.fillRect(0, 0, W, H);
+
+  drawStars();
+  drawHeader();
+  drawSpiralTrack();
+  drawPegs();
+  drawSlots();
+  drawLauncher();
+  drawBall();
+  drawParticles();
+  drawPowerMeter();
+  drawFlash();
+
+  if (revealState !== 'hidden') drawRevealCard();
+  if (state === 'IDLE') drawIdlePrompt();
+  if (state === 'RESET') drawResetOverlay();
+}
+
+// Stars
+const STARS = Array.from({ length: 60 }, () => ({
+  x: Math.random() * W, y: Math.random() * H,
+  r: Math.random() * 1.5,
+  alpha: 0.2 + Math.random() * 0.5
+}));
+function drawStars() {
+  STARS.forEach(s => {
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(255,215,0,${s.alpha * (0.5 + 0.5 * Math.sin(idleT + s.x))})`;
+    ctx.fill();
+  });
+}
+
+function drawHeader() {
+  // Top bar
+  const grad = ctx.createLinearGradient(0, 0, W, 0);
+  grad.addColorStop(0, '#1a0e00');
+  grad.addColorStop(0.5, '#2d1a00');
+  grad.addColorStop(1, '#1a0e00');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, W, 110);
+
+  // Gold border bottom
+  ctx.strokeStyle = '#FFD700';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(0, 110);
+  ctx.lineTo(W, 110);
+  ctx.stroke();
+
+  // Changi Arcade
+  ctx.fillStyle = '#FFD700';
+  ctx.font = 'bold 16px Arial Black, Arial';
+  ctx.textAlign = 'center';
+  ctx.fillText('CHANGI ARCADE', W / 2, 28);
+
+  // Decorative dots
+  ctx.fillStyle = '#FF8C00';
+  [-80, -40, 40, 80].forEach(dx => {
+    ctx.beginPath();
+    ctx.arc(W / 2 + dx, 28, 2, 0, Math.PI * 2);
+    ctx.fill();
+  });
+
+  // Title
+  ctx.font = 'bold 46px Arial Black, Arial';
+  const titleGrad = ctx.createLinearGradient(W / 2 - 150, 0, W / 2 + 150, 0);
+  titleGrad.addColorStop(0, '#FF8C00');
+  titleGrad.addColorStop(0.5, '#FFD700');
+  titleGrad.addColorStop(1, '#FF8C00');
+  ctx.fillStyle = titleGrad;
+  ctx.fillText('WINNING SHOT', W / 2, 72);
+
+  // Tagline
+  ctx.font = '14px Arial, sans-serif';
+  ctx.fillStyle = '#CC9900';
+  ctx.fillText('Pull It. Launch It. Win It.', W / 2, 96);
+}
+
+function drawSpiralTrack() {
+  // Background glow for spiral area
+  const grd = ctx.createRadialGradient(SPIRAL_CX, SPIRAL_CY, 10, SPIRAL_CX, SPIRAL_CY, 160);
+  grd.addColorStop(0, 'rgba(255,140,0,0.08)');
+  grd.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = grd;
+  ctx.fillRect(0, 120, W, 270);
+
+  // Draw spiral track
+  ctx.save();
+  ctx.lineWidth = 10;
+  ctx.lineCap = 'round';
+
+  // Outer glow
+  ctx.shadowBlur = 12;
+  ctx.shadowColor = '#FF8C00';
+
+  for (let layer = 0; layer < 2; layer++) {
+    ctx.strokeStyle = layer === 0 ? 'rgba(255,140,0,0.3)' : '#1a0800';
+    ctx.lineWidth = layer === 0 ? 16 : 8;
+    ctx.beginPath();
+    for (let i = 0; i <= 100; i++) {
+      const t = i / 100;
+      const pt = spiralPoint(t);
+      if (i === 0) ctx.moveTo(pt.x, pt.y);
+      else ctx.lineTo(pt.x, pt.y);
+    }
+    ctx.stroke();
+  }
+
+  // Highlight track (gold outline)
+  ctx.lineWidth = 3;
+  ctx.strokeStyle = 'rgba(255,215,0,0.6)';
+  ctx.shadowBlur = 6;
+  ctx.shadowColor = '#FFD700';
+  ctx.beginPath();
+  for (let i = 0; i <= 100; i++) {
+    const t = i / 100;
+    const pt = spiralPoint(t);
+    if (i === 0) ctx.moveTo(pt.x, pt.y);
+    else ctx.lineTo(pt.x, pt.y);
+  }
+  ctx.stroke();
+
+  // Animated dots along spiral
+  const dotT = (idleT * 0.15) % 1;
+  for (let k = 0; k < 4; k++) {
+    const t = (dotT + k * 0.25) % 1;
+    const pt = spiralPoint(t);
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, 4, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(255,215,0,${0.8 - t * 0.5})`;
+    ctx.fill();
+  }
+
+  ctx.shadowBlur = 0;
+  ctx.restore();
+
+  // Entry arrow
+  const ep = spiralPoint(0);
+  ctx.fillStyle = '#FFD700';
+  ctx.font = 'bold 13px Arial';
+  ctx.textAlign = 'center';
+  ctx.fillText('ENTER', ep.x, ep.y - 20);
+
+  // Spiral label
+  ctx.font = 'bold 11px Arial';
+  ctx.fillStyle = '#FF8C00';
+  ctx.fillText('KINETIC SPIRAL TRACK', W / 2, 130);
+}
+
+function drawPegs() {
+  pegs.forEach(peg => {
+    const glow = peg.flash > 0;
+    ctx.save();
+    if (glow) {
+      ctx.shadowBlur = 15;
+      ctx.shadowColor = '#FFD700';
+    }
+    ctx.beginPath();
+    ctx.arc(peg.x, peg.y, peg.r, 0, Math.PI * 2);
+    ctx.fillStyle = glow ? `rgba(255,215,0,${peg.flash})` : '#4a3000';
+    ctx.fill();
+    ctx.strokeStyle = '#FFD700';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+    ctx.restore();
+  });
+}
+
+function drawSlots() {
+  // Draw channel walls
+  ctx.strokeStyle = 'rgba(255,215,0,0.2)';
+  ctx.lineWidth = 1;
+  for (let i = 0; i <= NUM_SLOTS; i++) {
+    const x = 20 + SLOT_W * i;
+    ctx.beginPath();
+    ctx.moveTo(x, PLINKO_BOTTOM + 20);
+    ctx.lineTo(x, SLOT_Y + 30);
+    ctx.stroke();
+  }
+
+  slots.forEach((slot, i) => {
+    const sx = 20 + SLOT_W * i;
+    const sy = PLINKO_BOTTOM + 20;
+    const sh = SLOT_Y + 30 - sy;
+
+    // Slot background
+    const active = slot.active;
+    const flashVal = slot.flash;
+
+    ctx.save();
+    if (active) {
+      ctx.shadowBlur = 20;
+      ctx.shadowColor = slot.prize.color;
+    }
+
+    const slotGrad = ctx.createLinearGradient(sx, sy, sx, sy + sh);
+    if (active) {
+      slotGrad.addColorStop(0, slot.prize.color + '99');
+      slotGrad.addColorStop(1, slot.prize.color + '33');
+    } else {
+      slotGrad.addColorStop(0, '#0d0800');
+      slotGrad.addColorStop(1, '#050200');
+    }
+    ctx.fillStyle = slotGrad;
+    ctx.fillRect(sx + 1, sy, SLOT_W - 2, sh);
+
+    // Slot border
+    ctx.strokeStyle = active ? slot.prize.color : '#2a1800';
+    ctx.lineWidth = active ? 2 : 1;
+    ctx.strokeRect(sx + 1, sy, SLOT_W - 2, sh);
+    ctx.restore();
+
+    // Prize label (abbreviated)
+    const label = slot.prize.label;
+    const lines = abbreviate(label);
+    ctx.textAlign = 'center';
+    ctx.font = `bold ${SLOT_W < 55 ? 8 : 9}px Arial`;
+    ctx.fillStyle = active ? '#ffffff' : '#888';
+    lines.forEach((line, li) => {
+      ctx.fillText(line, slot.x, SLOT_Y + 2 + li * 11);
+    });
+  });
+}
+
+function abbreviate(label) {
+  const map = {
+    '$5 Voucher': ['$5', 'VCHR'],
+    'Local Souvenir': ['LOCAL', 'SOUVR'],
+    'Return Voucher': ['RTRN', 'VCHR'],
+    'Bag Charm': ['BAG', 'CHRM'],
+    '5g Gold Bar': ['5g', 'GOLD'],
+    '10g Gold Bar': ['10g', 'GOLD'],
+    'iPhone 17 Pro': ['iPHN', '17P'],
+    '$1,000 Cash': ['$1K', 'CASH'],
+  };
+  return map[label] || [label];
+}
+
+function drawLauncher() {
+  const lx = LAUNCHER_X, ly = LAUNCHER_Y;
+
+  // Platform base
+  ctx.save();
+  ctx.shadowBlur = 15;
+  ctx.shadowColor = '#FF8C00';
+  const baseGrad = ctx.createLinearGradient(lx - 50, ly, lx + 50, ly);
+  baseGrad.addColorStop(0, '#1a0e00');
+  baseGrad.addColorStop(0.5, '#3d2000');
+  baseGrad.addColorStop(1, '#1a0e00');
+  ctx.fillStyle = baseGrad;
+  ctx.beginPath();
+  ctx.roundRect(lx - 55, ly + 10, 110, 35, 8);
+  ctx.fill();
+  ctx.strokeStyle = '#FFD700';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.restore();
+
+  // Slingshot forks
+  const forkH = 45;
+  const forkW = 30;
+  ctx.save();
+  ctx.lineWidth = 8;
+  ctx.lineCap = 'round';
+  ctx.shadowBlur = 10;
+  ctx.shadowColor = '#FF8C00';
+
+  // Left fork
+  ctx.strokeStyle = '#8B4513';
+  ctx.beginPath();
+  ctx.moveTo(lx - forkW + 5, ly + 10);
+  ctx.lineTo(lx - forkW, ly - forkH);
+  ctx.stroke();
+  ctx.strokeStyle = '#A0522D';
+  ctx.lineWidth = 5;
+  ctx.stroke();
+
+  // Right fork
+  ctx.lineWidth = 8;
+  ctx.strokeStyle = '#8B4513';
+  ctx.beginPath();
+  ctx.moveTo(lx + forkW - 5, ly + 10);
+  ctx.lineTo(lx + forkW, ly - forkH);
+  ctx.stroke();
+  ctx.strokeStyle = '#A0522D';
+  ctx.lineWidth = 5;
+  ctx.stroke();
+
+  // Fork tips (gold caps)
+  ctx.fillStyle = '#FFD700';
+  ctx.shadowBlur = 8;
+  ctx.shadowColor = '#FFD700';
+  ctx.beginPath();
+  ctx.arc(lx - forkW, ly - forkH, 5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(lx + forkW, ly - forkH, 5, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Elastic bands
+  if (state === 'AIMING') {
+    const pullDist = power * 25;
+    const ballPosX = lx;
+    const ballPosY = ly - forkH + pullDist + 15;
+
+    ctx.lineWidth = 3;
+    ctx.shadowBlur = 5;
+    ctx.shadowColor = '#FF8C00';
+    ctx.strokeStyle = '#CC6600';
+    // Left band
+    ctx.beginPath();
+    ctx.moveTo(lx - forkW, ly - forkH);
+    ctx.quadraticCurveTo(lx - 10, ballPosY - 5, ballPosX - 8, ballPosY);
+    ctx.stroke();
+    // Right band
+    ctx.beginPath();
+    ctx.moveTo(lx + forkW, ly - forkH);
+    ctx.quadraticCurveTo(lx + 10, ballPosY - 5, ballPosX + 8, ballPosY);
+    ctx.stroke();
+  } else {
+    // Relaxed bands
+    ctx.lineWidth = 2;
+    ctx.strokeStyle = '#8B4000';
+    ctx.shadowBlur = 0;
+    ctx.beginPath();
+    ctx.moveTo(lx - forkW, ly - forkH);
+    ctx.quadraticCurveTo(lx - 5, ly - forkH + 15, lx, ly - forkH + 10);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(lx + forkW, ly - forkH);
+    ctx.quadraticCurveTo(lx + 5, ly - forkH + 15, lx, ly - forkH + 10);
+    ctx.stroke();
+  }
+
+  ctx.restore();
+
+  // Ball in launcher (IDLE/AIMING states)
+  if (state === 'IDLE' || state === 'AIMING') {
+    const bobOffset = state === 'IDLE' ? idleBobY : 0;
+    const pullOffset = state === 'AIMING' ? power * 25 : 0;
+    const bx = lx;
+    const by = ly - forkH + 15 + bobOffset + pullOffset;
+    drawBallAt(bx, by, 14, state === 'AIMING' ? power : 0);
+  }
+}
+
+function drawBallAt(x, y, r, glowIntensity) {
+  ctx.save();
+  if (glowIntensity > 0) {
+    ctx.shadowBlur = 10 + glowIntensity * 20;
+    ctx.shadowColor = '#FF8C00';
+  }
+
+  // Ball gradient
+  const grad = ctx.createRadialGradient(x - r * 0.3, y - r * 0.3, r * 0.1, x, y, r);
+  grad.addColorStop(0, '#ffffff');
+  grad.addColorStop(0.3, '#FFD700');
+  grad.addColorStop(0.7, '#FF8C00');
+  grad.addColorStop(1, '#8B4000');
+
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  // Shine
+  ctx.beginPath();
+  ctx.arc(x - r * 0.28, y - r * 0.28, r * 0.32, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function drawBall() {
+  if (state !== 'TRAVEL') return;
+
+  // Trail
+  ball.trail.forEach((pt, i) => {
+    const frac = (i + 1) / ball.trail.length;
+    const alpha = frac * 0.6 * (1 - pt.age);
+    const r = ball.r * frac * 0.7;
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, Math.max(r, 2), 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(255,180,0,${alpha})`;
+    ctx.fill();
+  });
+
+  drawBallAt(ball.x, ball.y, ball.r, 0.5);
+}
+
+function drawParticles() {
+  particles.forEach(p => {
+    ctx.save();
+    ctx.globalAlpha = p.life;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, p.r * p.life, 0, Math.PI * 2);
+    ctx.fillStyle = p.color;
+    ctx.shadowBlur = 8;
+    ctx.shadowColor = p.color;
+    ctx.fill();
+    ctx.restore();
+  });
+}
+
+function drawPowerMeter() {
+  if (state !== 'AIMING') return;
+  const mx = W - 30, my = H - 200;
+  const mh = 140, mw = 20;
+
+  // Background
+  ctx.fillStyle = '#0d0800';
+  ctx.strokeStyle = '#FFD700';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.roundRect(mx - mw / 2, my - mh, mw, mh, 4);
+  ctx.fill();
+  ctx.stroke();
+
+  // Fill
+  const fillH = mh * power;
+  const powerGrad = ctx.createLinearGradient(0, my, 0, my - mh);
+  powerGrad.addColorStop(0, '#00cc00');
+  powerGrad.addColorStop(0.5, '#FFD700');
+  powerGrad.addColorStop(1, '#FF3300');
+  ctx.fillStyle = powerGrad;
+  ctx.beginPath();
+  ctx.roundRect(mx - mw / 2 + 2, my - fillH + 2, mw - 4, fillH - 4, 3);
+  ctx.fill();
+
+  // Label
+  ctx.fillStyle = '#FFD700';
+  ctx.font = 'bold 10px Arial';
+  ctx.textAlign = 'center';
+  ctx.fillText('PWR', mx, my + 15);
+  ctx.fillText(Math.round(power * 100) + '%', mx, my + 27);
+}
+
+function drawFlash() {
+  if (flashAlpha <= 0) return;
+  ctx.fillStyle = `rgba(255,215,0,${flashAlpha * 0.4})`;
+  ctx.fillRect(0, 0, W, H);
+}
+
+function drawRevealCard() {
+  if (!prize) return;
+  const cw = 340, ch = 280;
+  const cx = W / 2, cy = H / 2;
+
+  ctx.save();
+  ctx.globalAlpha = revealAlpha;
+  ctx.translate(cx, cy);
+  ctx.scale(revealScale, revealScale);
+
+  // Backdrop blur overlay
+  ctx.fillStyle = 'rgba(0,0,0,0.75)';
+  ctx.fillRect(-W / 2 / revealScale, -H / 2 / revealScale, W / revealScale, H / revealScale);
+
+  // Card shadow
+  ctx.shadowBlur = 40;
+  ctx.shadowColor = prize.color;
+
+  // Card background
+  const cardGrad = ctx.createLinearGradient(-cw / 2, -ch / 2, cw / 2, ch / 2);
+  cardGrad.addColorStop(0, '#1a0e00');
+  cardGrad.addColorStop(0.5, '#2d1a00');
+  cardGrad.addColorStop(1, '#1a0e00');
+  ctx.fillStyle = cardGrad;
+  ctx.beginPath();
+  ctx.roundRect(-cw / 2, -ch / 2, cw, ch, 16);
+  ctx.fill();
+
+  // Card border
+  ctx.shadowBlur = 0;
+  ctx.strokeStyle = '#FFD700';
+  ctx.lineWidth = 3;
+  ctx.stroke();
+
+  // Inner accent border
+  ctx.strokeStyle = prize.color;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.roundRect(-cw / 2 + 8, -ch / 2 + 8, cw - 16, ch - 16, 10);
+  ctx.stroke();
+
+  // "YOU WIN!" header
+  ctx.fillStyle = '#FFD700';
+  ctx.font = 'bold 28px Arial Black, Arial';
+  ctx.textAlign = 'center';
+  ctx.fillText('YOU WIN!', 0, -80);
+
+  // Decorative stars around header
+  const starPts = [[-110, -82], [110, -82], [-90, -60], [90, -60]];
+  starPts.forEach(([sx, sy]) => {
+    drawStar(sx, sy, 6, '#FFD700');
+  });
+
+  // Prize color accent strip
+  ctx.fillStyle = prize.color + '44';
+  ctx.fillRect(-cw / 2 + 12, -45, cw - 24, 90);
+  ctx.strokeStyle = prize.color + '88';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(-cw / 2 + 12, -45, cw - 24, 90);
+
+  // Prize label
+  ctx.font = 'bold 34px Arial Black, Arial';
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillText(prize.label, 0, 15);
+
+  // Shine line
+  const lineGrad = ctx.createLinearGradient(-120, 0, 120, 0);
+  lineGrad.addColorStop(0, 'transparent');
+  lineGrad.addColorStop(0.5, prize.color);
+  lineGrad.addColorStop(1, 'transparent');
+  ctx.strokeStyle = lineGrad;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(-120, 32);
+  ctx.lineTo(120, 32);
+  ctx.stroke();
+
+  // Subtitle
+  ctx.font = '14px Arial';
+  ctx.fillStyle = '#CC9900';
+  ctx.fillText('CONGRATULATIONS!', 0, 58);
+
+  // Tap to continue
+  const pulse = 0.5 + 0.5 * Math.sin(idleT * 3);
+  ctx.font = '12px Arial';
+  ctx.fillStyle = `rgba(255,215,0,${0.4 + pulse * 0.6})`;
+  ctx.fillText('Tap anywhere to play again', 0, 100);
+
+  ctx.restore();
+}
+
+function drawStar(x, y, r, color) {
+  ctx.save();
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  for (let i = 0; i < 5; i++) {
+    const angle = (i * 4 * Math.PI) / 5 - Math.PI / 2;
+    const innerAngle = ((i * 4 + 2) * Math.PI) / 5 - Math.PI / 2;
+    if (i === 0) ctx.moveTo(x + Math.cos(angle) * r, y + Math.sin(angle) * r);
+    else ctx.lineTo(x + Math.cos(angle) * r, y + Math.sin(angle) * r);
+    ctx.lineTo(x + Math.cos(innerAngle) * (r * 0.4), y + Math.sin(innerAngle) * (r * 0.4));
+  }
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawIdlePrompt() {
+  const pulse = 0.5 + 0.5 * Math.sin(idleT * 2);
+  ctx.save();
+  ctx.globalAlpha = 0.5 + pulse * 0.5;
+  ctx.fillStyle = '#FFD700';
+  ctx.font = 'bold 16px Arial Black, Arial';
+  ctx.textAlign = 'center';
+  ctx.fillText('PRESS AND HOLD TO LAUNCH', W / 2, H - 28);
+  ctx.restore();
+
+  // Touch area indicator
+  ctx.save();
+  ctx.strokeStyle = `rgba(255,215,0,${0.2 + pulse * 0.15})`;
+  ctx.lineWidth = 2;
+  ctx.setLineDash([5, 5]);
+  ctx.beginPath();
+  ctx.arc(LAUNCHER_X, LAUNCHER_Y, 70, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawResetOverlay() {
+  // Nothing extra needed - just fade out
+}
+
+// --- MAIN LOOP ---
+function loop(ts) {
+  update(ts);
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
